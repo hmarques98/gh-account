@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<USAGE
+usage:
+  gh-account add <name> <folder> <email>   set up a GitHub account for every repo under <folder>
+  gh-account remove <name>                 undo the local setup for <name>
+  gh-account list                          show configured accounts
+
+example:
+  gh-account add acme ~/Acme you@acme.com
+USAGE
+  exit 1
+}
+
+ssh_config=~/.ssh/config
+mac=$([ "$(uname)" = Darwin ] && echo 1 || echo "")
+
+add() {
+  local name=$1 dir=${2%/} email=$3
+  local key=~/.ssh/id_ed25519_$name host=github-$name gitcfg=~/.gitconfig-$name
+  mkdir -p ~/.ssh "$dir"
+  touch "$ssh_config"
+
+  [ -f "$key" ] || ssh-keygen -t ed25519 -C "$email" -f "$key"
+  if [ -n "$mac" ]; then ssh-add --apple-use-keychain "$key"; else ssh-add "$key" || true; fi
+
+  echo "Log in to the GitHub account for '$name' (browser or paste a token):"
+  gh auth login -h github.com -p ssh --skip-ssh-key -s admin:public_key
+  gh ssh-key add "$key.pub" -t "$name@$(hostname -s)" || echo "Key upload failed (already on GitHub?), continuing."
+
+  if ! grep -q "^Host $host\$" "$ssh_config"; then
+    {
+      printf '\nHost %s\n  HostName github.com\n  User git\n  IdentityFile %s\n  IdentitiesOnly yes\n  AddKeysToAgent yes\n' "$host" "$key"
+      if [ -n "$mac" ]; then printf '  UseKeychain yes\n'; fi
+    } >> "$ssh_config"
+  fi
+
+  cat > "$gitcfg" <<CFG
+[user]
+  name = $(git config --global user.name || echo "$name")
+  email = $email
+[url "git@$host:"]
+  insteadOf = git@github.com:
+  insteadOf = https://github.com/
+CFG
+
+  git config --global --get "includeIf.gitdir:$dir/.path" >/dev/null ||
+    git config --global "includeIf.gitdir:$dir/.path" "$gitcfg"
+
+  ssh -T -o BatchMode=yes "git@$host" 2>&1 || true
+  echo "Done. Repos under $dir/ commit as $email and push with $key."
+}
+
+remove() {
+  local name=$1 host=github-$1
+  awk -v h="Host $host" '$0==h{skip=1;next} /^Host /{skip=0} !skip' "$ssh_config" > "$ssh_config.tmp" && mv "$ssh_config.tmp" "$ssh_config"
+  git config --global --get-regexp '^includeif\.' | while read -r k v; do
+    case "$v" in "$HOME/.gitconfig-$name"|"~/.gitconfig-$name") git config --global --unset "$k" ;; esac
+  done
+  rm -f ~/.gitconfig-"$name"
+  ssh-add -d ~/.ssh/id_ed25519_"$name" 2>/dev/null || true
+  echo "Removed local setup for '$name'. Key files kept: ~/.ssh/id_ed25519_$name(.pub)."
+  echo "Delete the key on GitHub and run 'gh auth logout' for that account if you still have access."
+}
+
+list() {
+  git config --global --get-regexp '^includeif\.' | sed -E 's/^includeif\.gitdir:(.*)\.path (.*)$/\1 -> \2/'
+}
+
+case "${1:-}" in
+  add)    [ $# -eq 4 ] || usage; add "$2" "$3" "$4" ;;
+  remove) [ $# -eq 2 ] || usage; remove "$2" ;;
+  list)   list ;;
+  *)      usage ;;
+esac
